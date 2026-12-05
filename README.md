@@ -97,6 +97,10 @@ bash tools/install.sh pack-deb   # 重新生成 deb
 
 托盘图标右键 → **设置…**（内置图形对话框）：
 
+<p align="center">
+  <img src="assets/settings-dialog.png" width="360" alt="设置窗口">
+</p>
+
 | 设置项 | 范围 | 默认值 | 说明 |
 |---|---|---|---|
 | 指针速度 | 0.1 – 1.5（0.01 步进） | 0.3 | 基础移动速度，同时影响滚动节奏 |
