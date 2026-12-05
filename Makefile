@@ -22,13 +22,28 @@ TESTS    = $(BIN)/mkc-tests
 CORE_OBJ = $(patsubst src/%.c,$(BIN)/%.o,$(SRC_CORE))
 IO_OBJ   = $(patsubst src/%.c,$(BIN)/%.o,$(SRC_IO))
 
-all: $(DAEMON)
+all: $(DAEMON)          # 默认目标必须最先声明（否则 make 只构建首个规则）
+
+# 编译次数（「关于…」窗口显示）：build-number.txt → src/buildno_gen.h。
+# install.sh pack/pack-deb 每次打包前递增 build-number.txt，头文件内容
+# 随之变化 → main.o/settings.o 重编 → 二进制带上新计数。内容未变不重写。
+BUILDNO := $(shell cat build-number.txt 2>/dev/null || echo 1)
+
+src/buildno_gen.h: build-number.txt
+	@printf '/* 由 Makefile 生成：编译次数（勿手改，来源 build-number.txt） */\n#define MKC_BUILD_NO %s\n#define MKC_BUILD_S "%s"\n' '$(BUILDNO)' '$(BUILDNO)' > $@.tmp
+	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
 
 $(BIN):
 	@mkdir -p $(BIN)
 
 $(BIN)/%.o: src/%.c src/mkc.h | $(BIN)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BIN)/main.o: src/buildno_gen.h
+$(BIN)/settings.o: src/buildno_gen.h
+
+# 头文件依赖：IO 层源文件都包含 mkcio.h（缺失会导致改头文件后不重编）
+$(IO_OBJ): src/mkcio.h
 
 $(DAEMON): $(CORE_OBJ) $(IO_OBJ)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
@@ -41,6 +56,15 @@ $(BIN)/tests.o: src/tests.c src/mkc.h | $(BIN)
 
 test: $(TESTS)
 	$(TESTS)
+
+# 手动递增编译次数（发布前执行一次：make buildno && make）——
+# 头文件内容随之变化 → main.o/settings.o 重编 → 二进制带上新计数；
+# 之后 pack / pack-deb 共用同一二进制，保证 installer 与 deb 一致
+buildno:
+	@n=$$(cat build-number.txt 2>/dev/null || echo 1); \
+	 n=$$((n + 1)); \
+	 echo "$$n" > build-number.txt; \
+	 echo "编译次数 → $$n"
 
 $(BIN)/inject-check: tools/inject-check.c $(filter-out $(BIN)/main.o,$(CORE_OBJ)) $(BIN)/uinput.o | $(BIN)
 	$(CC) $(CFLAGS) -I src -o $@ $^ -lm -ldl
@@ -63,4 +87,4 @@ installer: $(DAEMON)
 clean:
 	rm -rf $(BIN)
 
-.PHONY: all test check icons install installer clean
+.PHONY: all test buildno check icons install installer clean

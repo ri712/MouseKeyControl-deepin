@@ -5,6 +5,11 @@
 #include "mkc.h"
 #include <linux/input.h>
 
+/* 项目地址（「关于…」窗口与通知降级共用） */
+#ifndef MKC_PROJECT_URL
+#define MKC_PROJECT_URL "https://gitee.com/ri712/MouseKeyControl-deepin"
+#endif
+
 /* ================= evdev ================= */
 
 #define MKC_MAX_DEVS 64
@@ -90,7 +95,10 @@ enum {
 	MKC_MENU_HELP   = 5,       /* 使用说明                     */
 	MKC_MENU_SEP2   = 6,
 	MKC_MENU_QUIT   = 7,       /* 退出                         */
+	MKC_MENU_ABOUT  = 8,       /* 关于…                        */
 };
+
+#define MKC_MENU_ITEMS 8
 
 typedef struct mkc_tray_cbs {
 	void (*on_menu)(int id, void *ud);   /* 菜单点击（分隔线不会回调） */
@@ -138,6 +146,10 @@ bool mkc_settings_open(mkc_settings *s, const mkc_config *c, int tool,
                        const char *self_exe);
 /* 显示使用说明；无工具时返回 false（调用方降级） */
 bool mkc_settings_show_help(const mkc_config *c, int tool);
+/* 显示「关于…」窗口（版本 + 编译次数 + 可点击项目地址）；无工具时 false */
+bool mkc_settings_show_about(int tool);
+/* 关于窗口子进程入口（fork 后直接调用，阻塞至窗口关闭） */
+int  mkc_about_dialog_main(void);
 /* 帮助窗口子进程入口（fork 后直接调用，阻塞至窗口关闭） */
 int  mkc_help_dialog_main(const char *title, const char *text);
 /* 主循环调用：读取子进程输出。返回 1 = 已结束（fd 已关），

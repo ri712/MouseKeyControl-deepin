@@ -18,6 +18,8 @@
 #include "mkc.h"
 #include "mkcio.h"
 
+#include "buildno_gen.h"    /* MKC_BUILD_NO（Makefile 从 build-number.txt 生成） */
+
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -65,6 +67,15 @@ typedef struct app {
 	int  kbd_rep_tries;           /* 已尝试次数 */
 	long kbd_rep_guard_ms;        /* 重复参数守护：上次周期核对时刻 */
 
+	/* 修饰键物理状态（Ctrl 即时加速 / Shift 即时减速用）：只统计独占
+	 * 设备上的事件；解除独占时清零（此时不再收到抬起事件） */
+	bool k_lctrl, k_rctrl, k_lshift, k_rshift;
+
+	/* 双击反馈：托盘图标蓝块闪两下（pressed ↔ 常规交替，每帧 150ms） */
+	bool flash_active;
+	int  flash_step;              /* 0..3：偶=pressed 奇=常规，≥4 复原 */
+	long flash_next_ms;
+
 	mkc_tray     *tray;
 	mkc_settings  settings;
 	bool          settings_active;
@@ -83,6 +94,7 @@ static void refresh_tray(void);
 static void enter_blocked(const char *why);
 static void apply_actions(const mkc_actions *a);
 static void drain_device(int idx, long now);
+static void flash_tray(void);
 
 /* ---------- 注入 ---------- */
 
@@ -128,6 +140,11 @@ static void apply_actions(const mkc_actions *a)
 		case MKC_ACT_WHEEL:
 			ok = mkc_uinput_wheel(A.mouse_fd, ac->dy_wheel);
 			break;
+		case MKC_ACT_FEEDBACK:
+			mkc_log("「5」长按：双击左键（两下间隔 %dms）",
+			        (int)MKC_DBLCLICK_GAP_MS);
+			flash_tray();          /* 双击反馈：不注入，只闪图标 */
+			continue;
 		case MKC_ACT_CTRL_BTN:
 			if (ac->value)
 				ok = mkc_uinput_key(A.kbd_fd, MKC_KEY_LEFTCTRL, true);
@@ -206,6 +223,10 @@ static void replay_key(unsigned code, int value)
 
 static void refresh_tray(void)
 {
+	/* 双击反馈闪烁中：按键/状态变化会调用本函数，若此刻把真实状态
+	 * 写上去会和闪烁帧互相覆盖（图标跳变）。闪烁优先，闪完由
+	 * flash_pump 收尾统一恢复真实状态（≤600ms 内）。 */
+	if (A.flash_active) return;
 	if (!A.tray) return;
 	if (A.blocked) {
 		mkc_tray_set_state(A.tray, "disabled",
@@ -240,6 +261,34 @@ static void refresh_tray(void)
 	 * 新增的 -numeric 名字会因 dock 的图标缓存解析失败显示成回退图） */
 	mkc_tray_set_state(A.tray, "disabled", "鼠标键：数字模式",
 	                   "小键盘 = 数字输入（鼠标已停用）。按 Num Lock 切回鼠标模式。");
+}
+
+/* 双击反馈：托盘图标蓝块快速闪两下（与「按住左键」同一张 pressed 图，
+ * 交替 4 帧、每帧 150ms（Windows 版 90ms，在 dock 上观感太快，放慢），结束回到真实状态） */
+static void flash_tray(void)
+{
+	if (!A.tray) return;
+	A.flash_active = true;
+	A.flash_step = 0;
+	A.flash_next_ms = 0;          /* 立即显示第一帧 */
+}
+
+static void flash_pump(long now)
+{
+	if (!A.flash_active) return;
+	if (now < A.flash_next_ms) return;
+	if (A.flash_step >= 3) {      /* 3 帧即两下：蓝-灭-蓝，收尾恢复第 3 次 */
+		A.flash_active = false;
+		refresh_tray();           /* 闪完回到真实状态 */
+		return;
+	}
+	/* 帧间不动悬停提示（NULL=保留现有 tip）：tooltip 反复重绘会被
+	 * 看成图标多闪（尤其鼠标正悬停在托盘图标上时） */
+	mkc_tray_set_state(A.tray,
+	                   (A.flash_step % 2 == 0) ? "pressed" : "normal",
+	                   NULL, NULL);
+	A.flash_step++;
+	A.flash_next_ms = now + 150;
 }
 
 /* ---------- 配置 ---------- */
@@ -343,6 +392,9 @@ static void ungrab_all(void)
 	for (int i = 0; i < A.evdev.ndev; i++)
 		mkc_evdev_grab(&A.evdev.dev[i], false);
 	A.grabbed = false;
+	/* 解除独占后收不到抬起事件：修饰键状态清零（再次接管由事件重建） */
+	A.k_lctrl = A.k_rctrl = A.k_lshift = A.k_rshift = false;
+	mkc_engine_set_mods(&A.engine, false, false);
 }
 
 static void eval_state(void)
@@ -419,6 +471,24 @@ static void handle_key_event(mkc_evdev_dev *d, unsigned code, int value,
                              long now)
 {
 	bool physical = !mkc_evdev_is_virtual(d);
+
+	/* 修饰键状态跟踪（Ctrl/Shift 即时调速）：只认物理设备的按下/抬起，
+	 * 自动重复（value=2）不翻转状态 */
+	if (physical && value != 2) {
+		bool down = value == 1;
+		bool is_mod = true;
+		switch (code) {
+		case KEY_LEFTCTRL:   A.k_lctrl  = down; break;
+		case KEY_RIGHTCTRL:  A.k_rctrl  = down; break;
+		case KEY_LEFTSHIFT:  A.k_lshift = down; break;
+		case KEY_RIGHTSHIFT: A.k_rshift = down; break;
+		default: is_mod = false; break;
+		}
+		if (is_mod)
+			mkc_engine_set_mods(&A.engine,
+			                    A.k_lctrl || A.k_rctrl,
+			                    A.k_lshift || A.k_rshift);
+	}
 
 	if (code == KEY_NUMLOCK) {
 		if (!physical) return;
@@ -583,6 +653,16 @@ static void do_help(void)
 	}
 }
 
+static void do_about(void)
+{
+	int tool = mkc_settings_probe_tool();
+	if (!mkc_settings_show_about(tool))
+		mkc_tray_notify(A.tray, "关于 鼠标键",
+			"MouseKeyControl " MKC_VERSION "（"
+			MKC_BUILD_S "）\n把数字小键盘变成鼠标。\n项目地址："
+			MKC_PROJECT_URL);
+}
+
 static void on_menu(int id, void *ud)
 {
 	(void)ud;
@@ -604,6 +684,9 @@ static void on_menu(int id, void *ud)
 		break;
 	case MKC_MENU_HELP:
 		do_help();
+		break;
+	case MKC_MENU_ABOUT:
+		do_about();
 		break;
 	case MKC_MENU_QUIT:
 		A.want_quit = true;
@@ -635,9 +718,12 @@ static void poll_settings(void)
 	}
 	if (mkc_config_parse_form(&A.cfg, line)) {
 		persist_and_apply();
-		mkc_log("设置已更新：speed=%.2f accel=%.2f nudge=%d tap=%dms /=%s",
-		        A.cfg.speed, A.cfg.acceleration, A.cfg.nudge_pixels,
-		        A.cfg.tap_threshold_ms, A.cfg.slash_action);
+		mkc_log("设置已更新：speed=%.2f accel=%.2f ctrl=%.1f shift=%.1f "
+		        "nudge=%d tap=%dms /=%s 5=%s",
+		        A.cfg.speed, A.cfg.acceleration,
+		        A.cfg.ctrl_boost, A.cfg.shift_slow,
+		        A.cfg.nudge_pixels, A.cfg.tap_threshold_ms,
+		        A.cfg.slash_action, A.cfg.five_hold_action);
 	} else {
 		mkc_log("设置对话框输出无效，保持原配置");
 		mkc_tray_notify(A.tray, "鼠标键 设置",
@@ -683,9 +769,12 @@ static void run_check(void)
 	bool exists = mkc_file_exists(A.cfg_path);
 	mkc_config_load(A.cfg_path, &c);
 	printf("%s%s\n", A.cfg_path, exists ? "" : "（不存在，将用默认值）");
-	printf("  enabled=%d speed=%.2f accel=%.2f max=%.2f nudge=%d tap=%dms /=%s\n\n",
+	printf("  enabled=%d speed=%.2f accel=%.2f max=%.2f ctrl=%.1f shift=%.1f\n"
+	       "  nudge=%d tap=%dms /=%s 5=%s\n\n",
 	       c.enabled, c.speed, c.acceleration, c.max_move_speed,
-	       c.nudge_pixels, c.tap_threshold_ms, c.slash_action);
+	       c.ctrl_boost, c.shift_slow,
+	       c.nudge_pixels, c.tap_threshold_ms, c.slash_action,
+	       c.five_hold_action);
 
 	printf("[输入设备]\n");
 	if (A.evdev.ndev == 0)
@@ -828,9 +917,11 @@ int main(int argc, char **argv)
 			usage();
 			return 0;
 		}
-		if (!strcmp(argv[i], "--settings-dialog") && argc >= i + 7) {
+		if (!strcmp(argv[i], "--settings-dialog") && argc >= i + 10) {
 			/* 内置 GTK3 设置对话框（由托盘以子进程拉起，输出结果行）。
-			 * 布局约定：argv[0]=自身 argv[1]=--settings-dialog argv[2..6]=值 */
+			 * 布局约定：argv[i]=--settings-dialog，其后 9 个值 =
+			 * 速度 加速度 最高速度 Ctrl加速 Shift减速 步进 阈值
+			 * 「/」键标签 「5」键标签 */
 			return mkc_settings_dialog_main(argv + i - 1);
 		}
 	}
@@ -967,6 +1058,10 @@ int main(int argc, char **argv)
 			long d = A.kbd_rep_at_ms - now;
 			if (d < timeout) timeout = d > 0 ? d : 0;
 		}
+		if (A.flash_active) {
+			long d = A.flash_next_ms - now;
+			if (d < timeout) timeout = d > 0 ? d : 0;
+		}
 
 		if (getenv("MKC_DBG")) mkc_log("[dbg] poll 前 n=%d timeout=%ld", n, timeout);
 		int r = poll(pfd, (nfds_t)n, (int)timeout);
@@ -1026,9 +1121,12 @@ int main(int argc, char **argv)
 				poll_settings();  /* 对话框结束 → 解析结果 */
 		}
 
-		/* 引擎 tick：连续移动 / 滚轮 / 5 键长按 */
+		/* 双击反馈：托盘图标闪烁推进（每帧 150ms） */
+		flash_pump(now);
+
+		/* 引擎 tick：连续移动 / 滚轮 / 5 键长按 / 双击第二下 */
 		if (!A.blocked &&
-		    (mkc_engine_wants_fast(&A.engine) || A.engine.k5_state == 1) &&
+		    mkc_engine_wants_fast(&A.engine) &&
 		    now - A.last_tick_ms >= 15) {
 			A.last_tick_ms = now;
 			mkc_actions a;

@@ -11,20 +11,23 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MKC_VERSION "2.0"
+#define MKC_VERSION "2.3"
 
 /* ---------- 配置（字段名与 README「配置文件」表逐字对齐） ---------- */
 
 typedef struct mkc_config {
 	bool    enabled;             /* 总开关                       */
 	double  speed;               /* 指针速度     0.1 – 1.5  默认 0.3 */
-	double  acceleration;        /* 指针加速度   0.5 – 10.0 默认 6.9 */
-	double  max_move_speed;      /* 最高移动速度 0.4 – 1.5  默认 1.5（同速度刻度的上限） */
+	double  acceleration;        /* 指针加速度   0.5 – 10.0 默认 4.5 */
+	double  max_move_speed;      /* 最高移动速度 0.4 – 1.5  默认 1.1（加速段的天花板） */
 	bool    show_tray_icon;      /* 是否显示托盘图标              */
 	bool    ignore_num_lock;     /* 忽略 Num Lock 强制控制        */
 	bool    accept_injected_keys;/* 接受软件注入的小键盘按键       */
 	bool    debug_log;           /* 写 debug.log                 */
 	char    slash_action[16];    /* "middle" / "ctrl_left" / "ctrl_v" */
+	char    five_hold_action[16];/* "lock"（锁定左键）/ "double_click"（左键双击） */
+	double  ctrl_boost;          /* Ctrl 即时加速 1.0 – 8.0  默认 1.0（1=关闭） */
+	double  shift_slow;          /* Shift 即时减速 1.0 – 8.0 默认 1.0（1=关闭） */
 	int     nudge_pixels;        /* 轻点微调步进 2 – 15     默认 6  */
 	int     tap_threshold_ms;    /* 轻点阈值     100 – 300  默认 100 */
 } mkc_config;
@@ -44,6 +47,10 @@ typedef struct mkc_config {
 #define MKC_TAP_MIN_MS       100
 #define MKC_TAP_MAX_MS       300
 #define MKC_TAP_DEFAULT_MS   100
+/* Ctrl 即时加速 / Shift 即时减速：倍率范围（1.0 = 关闭） */
+#define MKC_MOD_MIN          1.0
+#define MKC_MOD_MAX          8.0
+#define MKC_MOD_DEFAULT      1.0
 
 void mkc_config_defaults(mkc_config *c);
 /* 把超范围/非法值收敛到允许区间；返回是否发生了改动。 */
@@ -59,6 +66,9 @@ bool mkc_config_parse_form(mkc_config *c, const char *line);
 /* 「/」键功能的中文名 ↔ 内部值 */
 const char *mkc_slash_label(const char *action);   /* "middle" → "中键单击" */
 const char *mkc_slack_label_to_action(const char *label); /* 反向 */
+/* 「5」键长按动作的中文名 ↔ 内部值 */
+const char *mkc_five_label(const char *action);    /* "lock" → "锁定左键" */
+const char *mkc_five_label_to_action(const char *label);  /* 反向 */
 
 /* ---------- 引擎输出动作 ---------- */
 
@@ -68,6 +78,7 @@ typedef enum mkc_action_type {
 	MKC_ACT_WHEEL,        /* dy: +1 向下一格, -1 向上一格               */
 	MKC_ACT_CTRL_BTN,     /* Ctrl+单击: button 字段有效                */
 	MKC_ACT_CTRL_V,       /* Ctrl+V 粘贴                              */
+	MKC_ACT_FEEDBACK,     /* 纯反馈不注入：触发双击反馈（托盘闪烁）      */
 } mkc_action_type;
 
 typedef struct mkc_action {
@@ -154,6 +165,9 @@ unsigned mkc_numeric_translate(unsigned code, bool *handled);
 
 /* 左键锁定（5 长按 / 0）的识别时长 */
 #define MKC_LOCK_MS 1000
+/* 双击两下之间的间隔：不留间隔时两次点击落在同一毫秒，
+ * 部分程序（如桌面）会当成一次点击（参照 Windows 版 20+20ms） */
+#define MKC_DBLCLICK_GAP_MS 30
 /* 从基础速度到「指针加速度」倍率的加速时长（README：1.2 秒） */
 #define MKC_RAMP_MS 1200
 /* 移动 tick 周期；基础速度 = speed × BASE_PX_PER_SEC 像素/秒 */
@@ -163,11 +177,16 @@ unsigned mkc_numeric_translate(unsigned code, bool *handled);
 typedef struct mkc_engine {
 	/* 配置快照（重启后由 main 重新灌入） */
 	double speed, acceleration, max_move_speed;
+	double ctrl_boost, shift_slow;         /* 修饰键即时调速倍率 */
+	int    five_hold_num;                  /* 0=锁定左键 1=左键双击 */
 	int    nudge_pixels, tap_threshold_ms;
 	int    slash_action_num;   /* 0=middle 1=ctrl_left 2=ctrl_v */
 
 	/* 门控 */
 	bool active;              /* enabled && (ignore_num_lock || !num_lock) */
+
+	/* 物理修饰键当前状态（set_mods 更新）：Ctrl 乘 boost / Shift 除以 slow */
+	bool mod_ctrl, mod_shift;
 
 	/* 方向键状态（下标 = 映射表中的槽位） */
 	struct {
@@ -181,9 +200,11 @@ typedef struct mkc_engine {
 	bool continuous;          /* 已进入连续移动（tap 窗口已过）              */
 	double accum_x, accum_y;  /* 亚像素累积                                */
 
-	/* 5 键：none / pressing（短按候选）/ 已锁定 */
-	int  k5_state;            /* 0 无 1 pressing 2 locked                   */
+	/* 5 键：none / pressing（短按候选）/ 已锁定 / 双击已触发（仍按住） */
+	int  k5_state;            /* 0 无 1 pressing 2 locked 3 dblclick fired  */
 	long k5_press_ms;
+	bool dblclick_pending;    /* 双击第二下待发（间隔 GAP 后由 tick 补发） */
+	long dblclick_second_ms;
 
 	/* 0 / . 锁定左键 */
 	bool left_latched;        /* 0 或 5 长按导致的左键保持                  */
@@ -197,11 +218,15 @@ typedef struct mkc_engine {
 	long next_wheel_ms;
 } mkc_engine;
 
-/* 滚轮节奏（毫秒/格）：随「指针速度」加快，钳制 [40,600] */
+/* 滚轮节奏（毫秒/格）：随「指针速度」加快，钳制 [30,300] */
 long wheel_interval_ms(double speed);
 
 void mkc_engine_init(mkc_engine *e, const mkc_config *c);
 void mkc_engine_set_config(mkc_engine *e, const mkc_config *c);
+/* 物理键盘 Ctrl/Shift 当前是否按住（主循环从 evdev 事件跟踪）。
+ * 仅影响按住连续移动的速度：Ctrl 乘 ctrl_boost、Shift 除以 shift_slow
+ * （同时按住复合计算），轻点/滚轮不受影响。 */
+void mkc_engine_set_mods(mkc_engine *e, bool ctrl, bool shift);
 /* 门控变化时调用：失活会释放所有按住的键/按钮（避免卡键）。 */
 /* 门控变化时调用：失活会把「按住中的按钮释放」写入 out（可为 NULL）。 */
 void mkc_engine_set_active(mkc_engine *e, bool active, long now, mkc_actions *out);

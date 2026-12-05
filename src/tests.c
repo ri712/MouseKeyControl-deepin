@@ -62,6 +62,8 @@ static void test_config_defaults(void)
 	CHECK(c.accept_injected_keys == false);
 	CHECK(c.debug_log == false);
 	CHECK(strcmp(c.slash_action, "middle") == 0);
+	CHECK(strcmp(c.five_hold_action, "lock") == 0);
+	CHECK(c.ctrl_boost == 1.0 && c.shift_slow == 1.0);
 	CHECK(c.nudge_pixels == 6);
 	CHECK(c.tap_threshold_ms == 100);
 }
@@ -78,6 +80,16 @@ static void test_config_clamp(void)
 	c.speed = 99;    c.acceleration = 50;   c.nudge_pixels = 99; c.tap_threshold_ms = 999;
 	CHECK(mkc_config_clamp(&c));
 	CHECK(c.speed == 1.5 && c.acceleration == 10.0 && c.nudge_pixels == 15 && c.tap_threshold_ms == 300);
+
+	/* 修饰键倍率与「5」长按动作 */
+	c.ctrl_boost = 0.2;  c.shift_slow = 99;  c.nudge_pixels = 2;  c.tap_threshold_ms = 100;
+	CHECK(mkc_config_clamp(&c));
+	CHECK(c.ctrl_boost == 1.0 && c.shift_slow == 8.0);
+	snprintf(c.five_hold_action, sizeof(c.five_hold_action), "double_click");
+	CHECK(!mkc_config_clamp(&c));                 /* 合法值不动 */
+	snprintf(c.five_hold_action, sizeof(c.five_hold_action), "bogus");
+	CHECK(mkc_config_clamp(&c));
+	CHECK(strcmp(c.five_hold_action, "lock") == 0);   /* 非法值回退到默认 */
 
 	snprintf(c.slash_action, sizeof(c.slash_action), "bogus");
 	CHECK(mkc_config_clamp(&c));
@@ -106,7 +118,9 @@ static void test_config_roundtrip(void)
 	/* 保存 + 带未知字段的文件重新读取 */
 	mkc_config_defaults(&c);
 	c.speed = 1.1; c.acceleration = 1.0; c.nudge_pixels = 10; c.tap_threshold_ms = 150;
+	c.ctrl_boost = 2.5; c.shift_slow = 3.0;
 	snprintf(c.slash_action, sizeof(c.slash_action), "ctrl_v");
+	snprintf(c.five_hold_action, sizeof(c.five_hold_action), "double_click");
 	CHECK(mkc_config_save(path, &c));
 
 	/* .bak 出现在第二次保存 */
@@ -122,12 +136,16 @@ static void test_config_roundtrip(void)
 	fputs("{\n \"speed\": 1.1,\n \"acceleration\": 1,\n \"nudge_pixels\": 10,\n"
 	      " \"tap_threshold_ms\": 150,\n \"exclusive_keyboard\": true,\n"
 	      " \"hi_res_scroll\": true,\n \"numlock_source\": \"auto\",\n"
+	      " \"ctrl_boost\": 2.5,\n \"shift_slow\": 3,\n"
+	      " \"five_hold_action\": \"double_click\",\n"
 	      " \"slash_action\": \"ctrl_v\",\n \"unknown_thing\": {\"x\": 1}\n}\n", f);
 	fclose(f);
 	mkc_config d;
 	CHECK(mkc_config_load(path, &d));
 	CHECK(d.speed == 1.1 && d.acceleration == 1.0);
 	CHECK(d.nudge_pixels == 10 && d.tap_threshold_ms == 150);
+	CHECK(d.ctrl_boost == 2.5 && d.shift_slow == 3.0);
+	CHECK(strcmp(d.five_hold_action, "double_click") == 0);
 	CHECK(strcmp(d.slash_action, "ctrl_v") == 0);
 
 	/* 畸形 JSON → 默认值 */
@@ -136,6 +154,7 @@ static void test_config_roundtrip(void)
 	fclose(f);
 	CHECK(mkc_config_load(path, &d));
 	CHECK(d.speed == 0.3 && d.enabled && !d.ignore_num_lock);
+	CHECK(d.ctrl_boost == 1.0 && strcmp(d.five_hold_action, "lock") == 0);
 
 	snprintf(cmd, sizeof(cmd), "rm -rf %s", g_tmpdir);
 	system(cmd);
@@ -146,18 +165,25 @@ static void test_config_parse_form(void)
 	mkc_config c;
 	mkc_config_defaults(&c);
 
-	CHECK(mkc_config_parse_form(&c, "0.5|8.0|1.2|10|200|Ctrl+V 粘贴"));
+	/* 新字段序：速度|加速度|最高速度|Ctrl加速|Shift减速|步进|阈值|「/」|「5」 */
+	CHECK(mkc_config_parse_form(&c,
+	                            "0.5|8.0|1.2|2.0|4.0|10|200|Ctrl+V 粘贴|左键双击"));
 	CHECK(c.speed == 0.5 && c.acceleration == 8.0);
 	CHECK(c.max_move_speed == 1.2);
+	CHECK(c.ctrl_boost == 2.0 && c.shift_slow == 4.0);
 	CHECK(c.nudge_pixels == 10 && c.tap_threshold_ms == 200);
 	CHECK(strcmp(c.slash_action, "ctrl_v") == 0);
+	CHECK(strcmp(c.five_hold_action, "double_click") == 0);
 
 	/* 超范围收敛 */
-	CHECK(mkc_config_parse_form(&c, "9.9|0.1|99|99|50|中键单击"));
+	CHECK(mkc_config_parse_form(&c,
+	                            "9.9|0.1|99|99|0.5|99|50|中键单击|锁定左键"));
 	CHECK(c.speed == 1.5 && c.acceleration == 0.5);
 	CHECK(c.max_move_speed == 1.5);
+	CHECK(c.ctrl_boost == 8.0 && c.shift_slow == 1.0);
 	CHECK(c.nudge_pixels == 15 && c.tap_threshold_ms == 100);
 	CHECK(strcmp(c.slash_action, "middle") == 0);
+	CHECK(strcmp(c.five_hold_action, "lock") == 0);
 
 	/* 垃圾字段不更新对应项；全部无效 → 不落盘 */
 	CHECK(!mkc_config_parse_form(&c, "abc|xyz||||"));
@@ -432,6 +458,123 @@ static void test_engine_key5(void)
 	CHECK(a.n == 0);
 }
 
+static void test_engine_mod_speed(void)
+{
+	/* Ctrl/Shift 即时调速：连续移动时按下即生效，同时按住复合计算 */
+	mkc_config c;
+	mkc_engine *e = mkengine(&c);
+	c.acceleration = 1.0;            /* 关掉斜坡：速度恒为 speed */
+	c.max_move_speed = 1.5;          /* 封顶 0.75（4.5×2）不拦截加速倍率 */
+	c.ctrl_boost = 2.0;
+	c.shift_slow = 2.0;
+	mkc_engine_set_config(e, &c);
+	mkc_actions a;
+
+	mkc_actions_clear(&a);
+	CHECK(mkc_engine_key(e, 72, 1, 0, &a));       /* 按住 8（上） */
+
+	int y0 = 0;
+	for (long t = 200; t <= 200 + 150; t += 15) {
+		mkc_actions_clear(&a);
+		mkc_engine_tick(e, t, &a);
+		y0 += total_move_y(&a);
+	}
+	/* 基准：0.3×15px/tick×10 帧 ≈ 45px（亚像素累积 ±15%） */
+	CHECK2(-y0 >= 38 && -y0 <= 52, "无修饰键时应为基础速度");
+
+	mkc_engine_set_mods(e, true, false);          /* Ctrl → ×2 */
+	int yc = 0;
+	for (long t = 400; t <= 400 + 150; t += 15) {
+		mkc_actions_clear(&a);
+		mkc_engine_tick(e, t, &a);
+		yc += total_move_y(&a);
+	}
+	CHECK2(-yc >= 76 && -yc <= 104, "按住 Ctrl 应立即加倍");
+
+	mkc_engine_set_mods(e, false, true);          /* Shift → ÷2 */
+	int ys = 0;
+	for (long t = 600; t <= 600 + 150; t += 15) {
+		mkc_actions_clear(&a);
+		mkc_engine_tick(e, t, &a);
+		ys += total_move_y(&a);
+	}
+	CHECK2(-ys >= 19 && -ys <= 26, "按住 Shift 应立即减半");
+
+	mkc_engine_set_mods(e, true, true);           /* 复合：×2÷2 = 基准 */
+	int yb = 0;
+	for (long t = 800; t <= 800 + 150; t += 15) {
+		mkc_actions_clear(&a);
+		mkc_engine_tick(e, t, &a);
+		yb += total_move_y(&a);
+	}
+	CHECK2(-yb >= 38 && -yb <= 52, "Ctrl+Shift 复合应回到基准速度");
+
+	mkc_engine_set_mods(e, false, false);
+	/* 轻点微调不受修饰键影响 */
+	mkc_engine_set_mods(e, true, true);
+	mkc_actions_clear(&a);
+	CHECK(mkc_engine_key(e, 72, 0, 900, &a));
+	CHECK(total_move_y(&a) == 0);                 /* 已连续移动：无补步 */
+	mkc_actions_clear(&a);
+	CHECK(mkc_engine_key(e, 75, 1, 910, &a));     /* 轻点 4（左） */
+	CHECK(mkc_engine_key(e, 75, 0, 950, &a));
+	CHECK(total_move_x(&a) == -6);                /* nudge 不乘倍率 */
+}
+
+static void test_engine_key5_double(void)
+{
+	/* 「5」长按 = 左键双击（five_hold_action="double_click"）：
+	 * 满 1 秒连发两下单击 + 反馈动作；不置锁定；不重复触发；短按仍单击 */
+	mkc_config c;
+	mkc_engine *e = mkengine(&c);
+	snprintf(c.five_hold_action, sizeof(c.five_hold_action), "double_click");
+	mkc_engine_set_config(e, &c);
+	mkc_actions a;
+
+	mkc_actions_clear(&a);
+	CHECK(mkc_engine_key(e, 76, 1, 0, &a));       /* 按下 5 */
+	CHECK(a.n == 0);                              /* 双击模式：按下不立即按下左键 */
+	CHECK(!mkc_engine_left_down(e));
+	mkc_actions_clear(&a);
+	mkc_engine_tick(e, 1000, &a);                 /* 满 1 秒：双击第一下 */
+	CHECK(a.n == 3);
+	CHECK(act(&a, 0)->type == MKC_ACT_BTN && act(&a, 0)->button == 1 && act(&a, 0)->value == 1);
+	CHECK(act(&a, 1)->type == MKC_ACT_BTN && act(&a, 1)->value == 0);
+	CHECK(act(&a, 2)->type == MKC_ACT_FEEDBACK);
+	CHECK(!mkc_engine_left_latched(e));
+	CHECK(!mkc_engine_left_down(e));              /* 双击后左键空闲 */
+	mkc_actions_clear(&a);
+	mkc_engine_tick(e, 1015, &a);                 /* 间隔未到：第二下不发 */
+	CHECK(a.n == 0);
+	mkc_actions_clear(&a);
+	mkc_engine_tick(e, 1035, &a);                 /* 间隔 30ms 到：第二下补发 */
+	CHECK(a.n == 2);
+	CHECK(act(&a, 0)->type == MKC_ACT_BTN && act(&a, 0)->button == 1 && act(&a, 0)->value == 1);
+	CHECK(act(&a, 1)->type == MKC_ACT_BTN && act(&a, 1)->value == 0);
+	mkc_actions_clear(&a);
+	mkc_engine_tick(e, 1100, &a);                 /* 继续按住：不重复触发 */
+	CHECK(a.n == 0);
+	CHECK(mkc_engine_key(e, 76, 0, 1200, &a));    /* 松开：不再补单击 */
+	CHECK(a.n == 0);
+
+	/* 拖拽锁定（0 键）中按 5：取消拖拽，长按不触发双击 */
+	mkc_actions_clear(&a);
+	CHECK(mkc_engine_key(e, 82, 1, 1300, &a));    /* 0 锁定左键 */
+	mkc_actions_clear(&a);
+	CHECK(mkc_engine_key(e, 76, 1, 1310, &a));    /* 5 取消拖拽 */
+	CHECK(a.n == 1 && act(&a, 0)->button == 1 && act(&a, 0)->value == 0);
+	mkc_actions_clear(&a);
+	mkc_engine_tick(e, 2400, &a);                 /* 满 1 秒：不应有双击 */
+	CHECK(a.n == 0);
+
+	/* 双击模式下短按仍是单击 */
+	mkc_actions_clear(&a);
+	CHECK(mkc_engine_key(e, 76, 1, 2500, &a));
+	CHECK(mkc_engine_key(e, 76, 0, 2560, &a));
+	CHECK(a.n == 2);                              /* down + up */
+	CHECK(!mkc_engine_left_latched(e));
+}
+
 static void test_engine_drag_lock(void)
 {
 	mkc_config c;
@@ -641,7 +784,7 @@ static void test_numeric_translate(void)
 	CHECK(mkc_numeric_translate(74, &h) == 74 && !h);  /* KP- 不翻译 */
 	CHECK(mkc_numeric_translate(55, &h) == 55 && !h);  /* KP* 不翻译 */
 	CHECK(mkc_numeric_translate(98, &h) == 98 && !h);  /* KP/ 不翻译 */
-	CHECK(!h || mkc_numeric_translate(30, &h) == 30 && !h);  /* 非小键盘键 */
+	CHECK((!h) || (mkc_numeric_translate(30, &h) == 30 && !h));  /* 非小键盘键 */
 }
 
 int main(void)
@@ -659,7 +802,9 @@ int main(void)
 	test_engine_direction_reset();
 	test_engine_direction_reset_on_release();
 	test_engine_max_speed_cap();
+	test_engine_mod_speed();
 	test_engine_key5();
+	test_engine_key5_double();
 	test_engine_drag_lock();
 	test_engine_right_middle();
 	test_engine_slash();

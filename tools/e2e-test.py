@@ -83,14 +83,14 @@ def main():
         # 3. GetLayout（dbusmenu-qt5 格式）
         rc, out, err = gdbus(bus_name, '/MenuBar',
                              'com.canonical.dbusmenu.GetLayout', '0', '5', '@as []')
-        ok = rc == 0 and '启用鼠标控制' in out and '退出' in out
-        check('GetLayout 应答可解析（含全部 7 项）', ok, out[:100] or err[:100])
+        ok = rc == 0 and '启用鼠标控制' in out and '关于…' in out and '退出' in out
+        check('GetLayout 应答可解析（含全部 8 项，含新增「关于…」）', ok, out[:100] or err[:100])
 
         # 4. GetGroupProperties + AboutToShow
         rc, out, err = gdbus(bus_name, '/MenuBar',
                              'com.canonical.dbusmenu.GetGroupProperties',
-                             '[1,2,4]', "['label']")
-        ok1 = rc == 0 and '启用鼠标控制' in out
+                             '[1,2,4,8]', "['label']")
+        ok1 = rc == 0 and '启用鼠标控制' in out and '关于…' in out
         rc, out, err = gdbus(bus_name, '/MenuBar',
                              'com.canonical.dbusmenu.AboutToShow', 0)
         ok2 = rc == 0

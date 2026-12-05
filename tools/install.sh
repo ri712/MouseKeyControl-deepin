@@ -15,7 +15,7 @@ cd "$(dirname "$0")/.."
 BIN_NAME=mousekeycontrold
 PREFIX=/usr/local
 ICON_OUT=${2:-$HOME/.local/share/icons/hicolor}
-MKC_VERSION=2.0
+MKC_VERSION=2.3
 
 # ---------- 图标（从 assets 生成多尺寸主题图标，名称与托盘代码一致） ----------
 
@@ -408,14 +408,15 @@ Categories=Utility;
 StartupNotify=true
 LAUNCHER
     [ -f README.md ] && cp README.md "$STAGE/usr/share/doc/mousekeycontrol/"
+    [ -f LICENSE ] && cp LICENSE "$STAGE/usr/share/doc/mousekeycontrol/"
 
     cat > "$STAGE/DEBIAN/control" <<CTRL
 Package: mousekeycontrol
-Version: 2.0
+Version: 2.3
 Section: utils
 Priority: optional
 Architecture: amd64
-Maintainer: MouseKeyControl
+Maintainer: ri712 <ri712@noreply.gitee.com>
 Depends: libc6 (>= 2.34), libsystemd0, libx11-6
 Description: 鼠标键 — 用数字小键盘控制鼠标
  关闭 Num Lock（灯灭）后小键盘变为鼠标：移动、单击、拖拽、滚轮；
@@ -437,8 +438,8 @@ udevadm trigger /dev/uinput 2>/dev/null || true
 # 把真实桌面用户加入组（uid>=1000 且有 shell 的用户）
 getent group mousekeycontrol >/dev/null || groupadd -r mousekeycontrol
 for u in $(awk -F: '$3 >= 1000 && $7 !~ /nologin|false/ {print $1}' /etc/passwd); do
-    gpasswd -a "$u" mousekeycontrol 2>/dev/null || true
-    gpasswd -a "$u" input 2>/dev/null || true
+    gpasswd -a "$u" mousekeycontrol >/dev/null 2>&1 || true
+    gpasswd -a "$u" input >/dev/null 2>&1 || true
 done
 
 # RCU 调优： Expedited 宽限期（缓解设备操作偶发长等待）
@@ -466,8 +467,9 @@ for ud in /run/user/*; do
     su -s /bin/sh "$u_name" -c \
         "XDG_RUNTIME_DIR=/run/user/$uid systemctl --user daemon-reload; \
          XDG_RUNTIME_DIR=/run/user/$uid systemctl --user restart mousekeycontrol.service" \
-        2>/dev/null || true
+        >/dev/null 2>&1 || true
 done
+exit 0
 POST
 
     cat > "$STAGE/DEBIAN/prerm" <<'PRE'
@@ -483,9 +485,9 @@ PRE
     find "$STAGE" -type f -exec chmod 0644 {} \;
     chmod 0755 "$STAGE/usr/bin/$BIN_NAME" "$STAGE/DEBIAN/postinst" "$STAGE/DEBIAN/prerm"
 
-    dpkg-deb --build --root-owner-group "$STAGE" mousekeycontrol_2.0_amd64.deb
+    dpkg-deb --build --root-owner-group "$STAGE" mousekeycontrol_2.3_amd64.deb
     rm -rf "$STAGE"
-    echo "已生成：$PWD/mousekeycontrol_2.0_amd64.deb"
+    echo "已生成：$PWD/mousekeycontrol_2.3_amd64.deb"
     echo "新电脑安装：双击该文件（软件包安装器）→ 安装 → 注销重登即可。"
 }
 

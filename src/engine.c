@@ -6,10 +6,15 @@
  *    从基础速度加速到 speed×acceleration；
  *  - 加键、减键、换向都算新手势：速度立刻回到基础值重新加速（不打断移动）；
  *  - 对角线归一化；亚像素余量累积到下一帧；
- *  - 5：短按＝左键单击，按住 1 秒＝锁定左键，再按一下解除；
+ *  - 5：短按＝左键单击（锁定模式按下即按下；双击模式松开时完成），
+ *    按住 1 秒＝按设置执行「锁定左键」（默认，再按一下解除）或
+ *    「左键双击」（触发时托盘图标闪两下反馈）；
  *  - 0：锁定左键（开始拖拽）；.：释放左键；
  *  - *：右键（按住保持按下）；/：中键 / Ctrl+左键 / Ctrl+V（设置选择）；
- *  - +/-：按住持续向下/向上滚动，速度受「指针速度」影响。
+ *  - +/-：按住持续向下/向上滚动，速度受「指针速度」影响；
+ *  - 按住连续移动时：Ctrl 立即乘「Ctrl 即时加速」倍率、Shift 立即除以
+ *    「Shift 即时减速」倍率（同时按住复合计算；作用于「最高移动速度」
+ *    封顶之后；轻点与滚轮不受影响）。
  */
 #define _GNU_SOURCE
 #include "mkc.h"
@@ -103,6 +108,11 @@ static int slash_num(const char *a)
 	return 0;
 }
 
+static int five_num(const char *a)
+{
+	return strcmp(a, "double_click") == 0 ? 1 : 0;
+}
+
 void mkc_engine_init(mkc_engine *e, const mkc_config *c)
 {
 	memset(e, 0, sizeof(*e));
@@ -117,6 +127,15 @@ void mkc_engine_set_config(mkc_engine *e, const mkc_config *c)
 	e->nudge_pixels     = c->nudge_pixels;
 	e->tap_threshold_ms = c->tap_threshold_ms;
 	e->slash_action_num = slash_num(c->slash_action);
+	e->five_hold_num    = five_num(c->five_hold_action);
+	e->ctrl_boost       = c->ctrl_boost;
+	e->shift_slow       = c->shift_slow;
+}
+
+void mkc_engine_set_mods(mkc_engine *e, bool ctrl, bool shift)
+{
+	e->mod_ctrl  = ctrl;
+	e->mod_shift = shift;
 }
 
 /* 释放所有托管中的按钮（失活或卡键防护）。 */
@@ -234,6 +253,14 @@ bool mkc_engine_key(mkc_engine *e, unsigned code, int value, long now,
 				e->left_latched = false;
 				return true;
 			}
+			if (e->five_hold_num == 1) {
+				/* 双击模式：按下不立即按下左键（按住期间左键保持
+				 * 空闲，1 秒后才能干净地发双击）；短按在松开
+				 * 瞬间完成单击（与 Windows 版一致） */
+				e->k5_state = 1;
+				e->k5_press_ms = now;
+				return true;
+			}
 			if (e->left_down) return false;   /* 5 单击按下中，忽略 */
 			mkc_actions_push(out, MKC_ACT_BTN, 0, 0, 1, 1);
 			e->left_down = true;
@@ -241,12 +268,20 @@ bool mkc_engine_key(mkc_engine *e, unsigned code, int value, long now,
 			e->k5_press_ms = now;
 		} else if (e->k5_state == 1) {
 			if (now - e->k5_press_ms < MKC_LOCK_MS) {
-				/* 短按：完成单击 */
-				mkc_actions_push(out, MKC_ACT_BTN, 0, 0, 1, 0);
-				e->left_down = false;
+				if (e->five_hold_num == 1) {
+					/* 双击模式短按：松开瞬间完成单击 */
+					mkc_actions_push(out, MKC_ACT_BTN, 0, 0, 1, 1);
+					mkc_actions_push(out, MKC_ACT_BTN, 0, 0, 1, 0);
+				} else {
+					/* 锁定模式短按：完成单击（按下时已发 down） */
+					mkc_actions_push(out, MKC_ACT_BTN, 0, 0, 1, 0);
+					e->left_down = false;
+				}
 			}
-			/* 长按已转锁定：抬起不改状态 */
+			/* 长按已触发（锁定/双击）：抬起不改状态 */
 			e->k5_state = 0;
+		} else if (e->k5_state == 3) {
+			e->k5_state = 0;          /* 双击已触发过：抬起仅复位 */
 		}
 		return true;
 
@@ -341,10 +376,34 @@ void mkc_engine_tick(mkc_engine *e, long now, mkc_actions *out)
 {
 	if (!e->active) return;
 
-	/* 5 键长按 → 锁定左键 */
+	/* 双击第二下：到点且左键空闲才补发（期间若被 0 键拖拽占用则放弃，
+	 * 宁缺勿滥——第二下不该打断用户的新手势） */
+	if (e->dblclick_pending && now >= e->dblclick_second_ms) {
+		e->dblclick_pending = false;
+		if (!e->left_down && !e->left_latched) {
+			mkc_actions_push(out, MKC_ACT_BTN, 0, 0, 1, 1);
+			mkc_actions_push(out, MKC_ACT_BTN, 0, 0, 1, 0);
+		}
+	}
+
+	/* 5 键长按：按设置执行「锁定左键」（默认）或「左键双击」 */
 	if (e->k5_state == 1 && now - e->k5_press_ms >= MKC_LOCK_MS) {
-		e->k5_state = 2;
-		e->left_latched = true;
+		if (e->five_hold_num == 1) {
+			/* 双击模式：左键空闲时发第一下单击 + 反馈闪烁；拖拽/
+			 * 锁定中不触发（左键已被 0 键按住）。第二下延迟
+			 * GAP 后补发——连发会被部分程序当成一次点击 */
+			if (!e->left_down && !e->left_latched) {
+				mkc_actions_push(out, MKC_ACT_BTN, 0, 0, 1, 1);
+				mkc_actions_push(out, MKC_ACT_BTN, 0, 0, 1, 0);
+				mkc_actions_push(out, MKC_ACT_FEEDBACK, 0, 0, 0, 0);
+				e->dblclick_pending = true;
+				e->dblclick_second_ms = now + MKC_DBLCLICK_GAP_MS;
+			}
+			e->k5_state = 3;    /* 已触发：松开不再补单击 */
+		} else {
+			e->k5_state = 2;
+			e->left_latched = true;
+		}
 	}
 
 	/* 连续移动 */
@@ -367,6 +426,14 @@ void mkc_engine_tick(mkc_engine *e, long now, mkc_actions *out)
 			/* 有效速度 = speed×加速系数，封顶「最高移动速度」 */
 			double m = e->speed * factor;
 			if (m > e->max_move_speed) m = e->max_move_speed;
+			/* 修饰键即时调速（按下即生效，不等斜坡）：
+			 * Ctrl 乘 boost、Shift 除以 slow，同时按住复合计算。
+			 * 作用于封顶之后 —— 否则默认封顶 1.1 会把加速吃掉；
+			 * 轻点阈值与轻点微调不受影响，滚轮不调速。 */
+			double mod = 1.0;
+			if (e->mod_ctrl)  mod *= e->ctrl_boost;
+			if (e->mod_shift) mod /= e->shift_slow;
+			m *= mod;
 			double px = m * MKC_BASE_PX_PER_SEC * MKC_TICK_MS / 1000.0;
 
 			double len = sqrt((double)e->vec_x * e->vec_x +
@@ -400,7 +467,7 @@ bool mkc_engine_wants_fast(const mkc_engine *e)
 {
 	return e->active &&
 	       (e->dir_down_count > 0 || e->wheel_up_down || e->wheel_down_down ||
-	        e->k5_state == 1);
+	        e->k5_state == 1 || e->k5_state == 3 || e->dblclick_pending);
 }
 
 bool mkc_engine_left_down(const mkc_engine *e)

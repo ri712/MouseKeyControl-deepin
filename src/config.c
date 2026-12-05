@@ -24,6 +24,9 @@ void mkc_config_defaults(mkc_config *c)
 	c->accept_injected_keys = false;
 	c->debug_log        = false;
 	snprintf(c->slash_action, sizeof(c->slash_action), "middle");
+	snprintf(c->five_hold_action, sizeof(c->five_hold_action), "lock");
+	c->ctrl_boost       = MKC_MOD_DEFAULT;
+	c->shift_slow       = MKC_MOD_DEFAULT;
 	c->nudge_pixels     = MKC_NUDGE_DEFAULT;
 	c->tap_threshold_ms = MKC_TAP_DEFAULT_MS;
 }
@@ -41,6 +44,10 @@ bool mkc_config_clamp(mkc_config *c)
 	if (n != c->nudge_pixels) { c->nudge_pixels = n; changed = true; }
 	int t = mkc_clampi(c->tap_threshold_ms, MKC_TAP_MIN_MS, MKC_TAP_MAX_MS);
 	if (t != c->tap_threshold_ms) { c->tap_threshold_ms = t; changed = true; }
+	double cb = mkc_clampd(c->ctrl_boost, MKC_MOD_MIN, MKC_MOD_MAX);
+	if (cb != c->ctrl_boost) { c->ctrl_boost = cb; changed = true; }
+	double ss = mkc_clampd(c->shift_slow, MKC_MOD_MIN, MKC_MOD_MAX);
+	if (ss != c->shift_slow) { c->shift_slow = ss; changed = true; }
 
 	const char *valid[] = { "middle", "ctrl_left", "ctrl_v" };
 	bool ok = false;
@@ -48,6 +55,15 @@ bool mkc_config_clamp(mkc_config *c)
 		if (strcmp(c->slash_action, valid[i]) == 0) ok = true;
 	if (!ok) {
 		snprintf(c->slash_action, sizeof(c->slash_action), "middle");
+		changed = true;
+	}
+
+	const char *fvalid[] = { "lock", "double_click" };
+	ok = false;
+	for (size_t i = 0; i < sizeof(fvalid) / sizeof(fvalid[0]); i++)
+		if (strcmp(c->five_hold_action, fvalid[i]) == 0) ok = true;
+	if (!ok) {
+		snprintf(c->five_hold_action, sizeof(c->five_hold_action), "lock");
 		changed = true;
 	}
 	return changed;
@@ -124,6 +140,8 @@ static void set_num(mkc_config *c, const char *key, double v)
 	if      (strcmp(key, "speed") == 0)        c->speed = v;
 	else if (strcmp(key, "acceleration") == 0) c->acceleration = v;
 	else if (strcmp(key, "max_move_speed") == 0) c->max_move_speed = v;
+	else if (strcmp(key, "ctrl_boost") == 0)   c->ctrl_boost = v;
+	else if (strcmp(key, "shift_slow") == 0)   c->shift_slow = v;
 	else if (strcmp(key, "nudge_pixels") == 0)
 		c->nudge_pixels = (int)lround(v);
 	else if (strcmp(key, "tap_threshold_ms") == 0)
@@ -159,6 +177,8 @@ bool mkc_config_load(const char *path, mkc_config *c)
 			if (!js_string(&j, val, sizeof(val))) break;
 			if (strcmp(key, "slash_action") == 0)
 				snprintf(c->slash_action, sizeof(c->slash_action), "%.15s", val);
+			else if (strcmp(key, "five_hold_action") == 0)
+				snprintf(c->five_hold_action, sizeof(c->five_hold_action), "%.15s", val);
 		} else if (strncmp(j.s, "true", 4) == 0 || strncmp(j.s, "false", 5) == 0) {
 			bool b;
 			if (!js_bool(&j, &b)) break;
@@ -192,6 +212,9 @@ bool mkc_config_save(const char *path, const mkc_config *c)
 		"  \"accept_injected_keys\": %s,\n"
 		"  \"debug_log\": %s,\n"
 		"  \"slash_action\": \"%s\",\n"
+		"  \"five_hold_action\": \"%s\",\n"
+		"  \"ctrl_boost\": %.2f,\n"
+		"  \"shift_slow\": %.2f,\n"
 		"  \"nudge_pixels\": %d,\n"
 		"  \"tap_threshold_ms\": %d\n"
 		"}\n",
@@ -201,7 +224,8 @@ bool mkc_config_save(const char *path, const mkc_config *c)
 		cc.ignore_num_lock ? "true" : "false",
 		cc.accept_injected_keys ? "true" : "false",
 		cc.debug_log ? "true" : "false",
-		cc.slash_action,
+		cc.slash_action, cc.five_hold_action,
+		cc.ctrl_boost, cc.shift_slow,
 		cc.nudge_pixels, cc.tap_threshold_ms);
 	return mkc_write_file_atomic(path, buf, true);
 }
@@ -228,16 +252,37 @@ const char *mkc_slack_label_to_action(const char *label)
 	return NULL;
 }
 
+/* 「5」键长按动作：内部值 ↔ 中文标签 */
+static const struct { const char *action, *label; } FIVE[] = {
+	{ "lock",        "锁定左键" },
+	{ "double_click", "左键双击" },
+};
+
+const char *mkc_five_label(const char *action)
+{
+	for (size_t i = 0; i < sizeof(FIVE) / sizeof(FIVE[0]); i++)
+		if (strcmp(action, FIVE[i].action) == 0) return FIVE[i].label;
+	return FIVE[0].label;
+}
+
+const char *mkc_five_label_to_action(const char *label)
+{
+	for (size_t i = 0; i < sizeof(FIVE) / sizeof(FIVE[0]); i++)
+		if (strcmp(label, FIVE[i].label) == 0) return FIVE[i].action;
+	return NULL;
+}
+
 /* ---------- 设置对话框输出解析 ----------
- * 顺序由对话框定义：速度 | 加速度 | 步进 | 阈值 | 「/」键功能
+ * 顺序由对话框定义：速度 | 加速度 | 最高速度 | Ctrl加速 | Shift减速
+ *                  | 步进 | 阈值 | 「/」键功能 | 「5」键长按
  * 任一字段非法 → 保持原值；整体无有效内容 → false。
  */
 bool mkc_config_parse_form(mkc_config *c, const char *line)
 {
-	char fields[7][128] = { "", "", "", "", "", "", "" };
+	char fields[9][128] = { "", "", "", "", "", "", "", "", "" };
 	int f = 0;
 	const char *p = line;
-	while (*p && f < 7) {
+	while (*p && f < 9) {
 		size_t w = 0;
 		while (*p && *p != '|' && *p != '\n' && *p != '\r') {
 			if (w + 1 < sizeof(fields[0])) fields[f][w++] = *p;
@@ -269,17 +314,31 @@ bool mkc_config_parse_form(mkc_config *c, const char *line)
 	}
 	if (fields[3][0]) {
 		char *end;
-		long v = strtol(fields[3], &end, 10);
-		if (end != fields[3]) { cc.nudge_pixels = (int)v; any = true; }
+		double v = strtod(fields[3], &end);
+		if (end != fields[3]) { cc.ctrl_boost = v; any = true; }
 	}
 	if (fields[4][0]) {
 		char *end;
-		long v = strtol(fields[4], &end, 10);
-		if (end != fields[4]) { cc.tap_threshold_ms = (int)v; any = true; }
+		double v = strtod(fields[4], &end);
+		if (end != fields[4]) { cc.shift_slow = v; any = true; }
 	}
 	if (fields[5][0]) {
-		const char *a = mkc_slack_label_to_action(fields[5]);
+		char *end;
+		long v = strtol(fields[5], &end, 10);
+		if (end != fields[5]) { cc.nudge_pixels = (int)v; any = true; }
+	}
+	if (fields[6][0]) {
+		char *end;
+		long v = strtol(fields[6], &end, 10);
+		if (end != fields[6]) { cc.tap_threshold_ms = (int)v; any = true; }
+	}
+	if (fields[7][0]) {
+		const char *a = mkc_slack_label_to_action(fields[7]);
 		if (a) { snprintf(cc.slash_action, sizeof(cc.slash_action), "%s", a); any = true; }
+	}
+	if (fields[8][0]) {
+		const char *a = mkc_five_label_to_action(fields[8]);
+		if (a) { snprintf(cc.five_hold_action, sizeof(cc.five_hold_action), "%s", a); any = true; }
 	}
 	if (!any) return false;
 	mkc_config_clamp(&cc);

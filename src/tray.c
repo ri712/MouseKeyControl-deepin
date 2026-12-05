@@ -75,20 +75,21 @@ struct mkc_tray {
 	char tip_body[256];
 	bool passive;                 /* Status=Passive：dock 隐藏图标 */
 	uint32_t layout_rev;
-	menu_item_def menu[7];
+	menu_item_def menu[MKC_MENU_ITEMS];
 
 	mkc_tray_cbs cbs;
 };
 
 static void menu_defaults(mkc_tray *t)
 {
-	static const menu_item_def def[7] = {
+	static const menu_item_def def[MKC_MENU_ITEMS] = {
 		{ MKC_MENU_ENABLE, "启用鼠标控制",              true,  true  },
 		{ MKC_MENU_IGNORE, "忽略 Num Lock（强制控制）",  true,  false },
 		{ MKC_MENU_SEP1,   NULL,                        false, false },
 		{ MKC_MENU_SETUP,  "设置…",                     false, false },
 		{ MKC_MENU_HELP,   "使用说明",                  false, false },
 		{ MKC_MENU_SEP2,   NULL,                        false, false },
+		{ MKC_MENU_ABOUT,  "关于…",                     false, false },
 		{ MKC_MENU_QUIT,   "退出",                      false, false },
 	};
 	memcpy(t->menu, def, sizeof(def));
@@ -398,7 +399,7 @@ static void reply_get_layout(mkc_tray *t, sd_bus_message *call)
 		t->layout_rev,
 		0,                                   /* 根项 id */
 		1u, "children-display", "s", "submenu",
-		7u,                                  /* 子项数（顺序即显示顺序） */
+		8u,                                  /* 子项数（顺序即显示顺序） */
 		MKC_ITEM(MKC_MENU_ENABLE, 5, "label", "s", "启用鼠标控制",
 		         "enabled", "b", 1, "visible", "b", 1,
 		         "toggle-type", "s", "checkmark",
@@ -413,6 +414,8 @@ static void reply_get_layout(mkc_tray *t, sd_bus_message *call)
 		MKC_ITEM(MKC_MENU_HELP,   3, "label", "s", "使用说明",
 		         "enabled", "b", 1, "visible", "b", 1),
 		MKC_ITEM(MKC_MENU_SEP2,   2, "type", "s", "separator", "visible", "b", 1),
+		MKC_ITEM(MKC_MENU_ABOUT,  3, "label", "s", "关于…",
+		         "enabled", "b", 1, "visible", "b", 1),
 		MKC_ITEM(MKC_MENU_QUIT,   3, "label", "s", "退出",
 		         "enabled", "b", 1, "visible", "b", 1));
 	if (rr < 0)
@@ -430,7 +433,7 @@ static void reply_get_group_props(mkc_tray *t, sd_bus_message *call)
 	sd_bus_message *r = NULL;
 	if (sb.sd_bus_message_new_method_return(call, &r) < 0) return;
 
-	int rr = sb.sd_bus_message_append(r, "a(ia{sv})", 7u,
+	int rr = sb.sd_bus_message_append(r, "a(ia{sv})", 8u,
 		MKC_GITEM(MKC_MENU_SEP1,   2, "type", "s", "separator", "visible", "b", 1),
 		MKC_GITEM(MKC_MENU_ENABLE, 5, "label", "s", "启用鼠标控制",
 		          "enabled", "b", 1, "visible", "b", 1,
@@ -444,6 +447,8 @@ static void reply_get_group_props(mkc_tray *t, sd_bus_message *call)
 		MKC_GITEM(MKC_MENU_SETUP,  3, "label", "s", "设置…",
 		          "enabled", "b", 1, "visible", "b", 1),
 		MKC_GITEM(MKC_MENU_HELP,   3, "label", "s", "使用说明",
+		          "enabled", "b", 1, "visible", "b", 1),
+		MKC_GITEM(MKC_MENU_ABOUT,  3, "label", "s", "关于…",
 		          "enabled", "b", 1, "visible", "b", 1),
 		MKC_GITEM(MKC_MENU_QUIT,   3, "label", "s", "退出",
 		          "enabled", "b", 1, "visible", "b", 1));
@@ -535,7 +540,7 @@ static int object_handler(sd_bus_message *m, void *ud, sd_bus_error *err)
 			send_empty_reply(t, m);
 			if (event && !strcmp(event, "clicked") && t->cbs.on_menu) {
 				bool ok = false;
-				for (int j = 0; j < 7; j++)
+				for (int j = 0; j < MKC_MENU_ITEMS; j++)
 					if (t->menu[j].id == id && t->menu[j].label)
 						ok = true;
 				if (ok) t->cbs.on_menu(id, t->cbs.ud);
@@ -667,11 +672,16 @@ void mkc_tray_set_state(mkc_tray *t, const char *icon_suffix,
 	char icon[80];
 	snprintf(icon, sizeof(icon), "mousekeycontrol-%s", icon_suffix);
 	bool icon_changed = strcmp(icon, t->icon) != 0;
-	bool tip_changed = strcmp(tip_title, t->tip_title) != 0 ||
-	                   strcmp(tip_body ? tip_body : "", t->tip_body) != 0;
+	/* tip_title = NULL：保留现有悬停提示（闪烁帧用它，避免 tooltip
+	 * 反复重绘——悬停在图标上触发双击时会被看成图标多闪） */
+	bool tip_changed = false;
+	if (tip_title) {
+		tip_changed = strcmp(tip_title, t->tip_title) != 0 ||
+		              strcmp(tip_body ? tip_body : "", t->tip_body) != 0;
+		snprintf(t->tip_title, sizeof(t->tip_title), "%s", tip_title);
+		snprintf(t->tip_body, sizeof(t->tip_body), "%s", tip_body ? tip_body : "");
+	}
 	snprintf(t->icon, sizeof(t->icon), "%s", icon);
-	snprintf(t->tip_title, sizeof(t->tip_title), "%s", tip_title);
-	snprintf(t->tip_body, sizeof(t->tip_body), "%s", tip_body ? tip_body : "");
 	if (t->registered && t->bus) {
 		if (icon_changed)
 			sb.sd_bus_emit_signal(t->bus, "/StatusNotifierItem",
@@ -697,7 +707,7 @@ void mkc_tray_set_checked(mkc_tray *t, bool enabled, bool ignore_num_lock)
 {
 	if (!t) return;
 	bool changed = false;
-	for (int i = 0; i < 7; i++) {
+	for (int i = 0; i < MKC_MENU_ITEMS; i++) {
 		if (t->menu[i].id == MKC_MENU_ENABLE &&
 		    t->menu[i].checked != enabled) {
 			t->menu[i].checked = enabled;
