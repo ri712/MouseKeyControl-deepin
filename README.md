@@ -9,6 +9,7 @@
 - 平台：deepin / Linux x86_64（X11 会话）
 - 语言：纯 C11，零第三方编译依赖
 - 部署：deb 双击安装，或单文件自包含安装包
+- Windows 版：[ri712/MouseKeyControl](https://gitee.com/ri712/MouseKeyControl)（同一套功能，.NET 8 + Win32，MIT 许可证）
 
 ---
 
